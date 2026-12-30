@@ -1,0 +1,11 @@
+{
+  "category": "General",
+  "description": "Administrator-only remote media-info refresh and optional English/original audio selection for engine-owned STRM items.",
+  "guid": "7a146e2b-79d4-4a2d-bfb1-c416dc33c7bc",
+  "name": "STRM MediaInfo",
+  "overview": "Source-bound STRM reprobe and optional audio fallback",
+  "owner": "Seerr Streams",
+  "status": "Active",
+  "targetAbi": "12.4.0.0",
+  "version": "1.2.0.0"
+}

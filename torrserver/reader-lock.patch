@@ -1,0 +1,153 @@
+--- a/reader.go
++++ b/reader.go
+@@ -3,7 +3,6 @@
+ import (
+ 	"context"
+ 	"errors"
+-	"fmt"
+ 	"io"
+ 	"sync"
+ 
+@@ -214,24 +213,26 @@
+ 			err = nil
+ 			return
+ 		}
+-		r.t.cl.lock()
+-		// TODO: Just reset pieces in the readahead window. This might help
+-		// prevent thrashing with small caches and file and piece priorities.
+-		r.log(log.Fstr("error reading torrent %s piece %d offset %d, %d bytes: %v",
+-			r.t.infoHash.HexString(), firstPieceIndex, firstPieceOffset, len(b1), err))
+-		if !r.t.updatePieceCompletion(firstPieceIndex) {
+-			r.log(log.Fstr("piece %d completion unchanged", firstPieceIndex))
+-		}
+-		// Update the rest of the piece completions in the readahead window, without alerting to
+-		// changes (since only the first piece, the one above, could have generated the read error
+-		// we're currently handling).
+-		if r.pieces.begin != firstPieceIndex {
+-			panic(fmt.Sprint(r.pieces.begin, firstPieceIndex))
+-		}
+-		for index := r.pieces.begin + 1; index < r.pieces.end; index++ {
++		r.refreshCompletions(firstPieceIndex, firstPieceOffset, len(b1), err)
++	}
++}
++
++// Rechecks piece completion after a failed storage read. The reader's position
++// can move while the read is running, so r.pieces may no longer start at the
++// piece that failed. That must not panic: net/http recovers the panic and the
++// client lock would stay held for good.
++func (r *reader) refreshCompletions(failed pieceIndex, offset int64, length int, err error) {
++	r.t.cl.lock()
++	defer r.t.cl.unlock()
++	r.log(log.Fstr("error reading torrent %s piece %d offset %d, %d bytes: %v",
++		r.t.infoHash.HexString(), failed, offset, length, err))
++	if !r.t.updatePieceCompletion(failed) {
++		r.log(log.Fstr("piece %d completion unchanged", failed))
++	}
++	for index := r.pieces.begin; index < r.pieces.end; index++ {
++		if index != failed {
+ 			r.t.updatePieceCompletion(index)
+ 		}
+-		r.t.cl.unlock()
+ 	}
+ }
+ 
+--- /dev/null	2026-12-21 01:45:52.837954644 +0000
++++ b/reader_lock_test.go
+@@ -0,0 +1,97 @@
++package torrent
++
++import (
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/anacrolix/torrent/metainfo"
++	"github.com/anacrolix/torrent/storage"
++)
++
++type failingStorage struct {
++	onRead func()
++	failed bool
++}
++
++func (s *failingStorage) OpenTorrent(*metainfo.Info, metainfo.Hash) (storage.TorrentImpl, error) {
++	return s, nil
++}
++func (s *failingStorage) Close() error                             { return nil }
++func (s *failingStorage) Piece(p metainfo.Piece) storage.PieceImpl { return failingPiece{s, p} }
++
++type failingPiece struct {
++	s *failingStorage
++	p metainfo.Piece
++}
++
++func (p failingPiece) ReadAt([]byte, int64) (int, error) {
++	if p.s.onRead != nil {
++		f := p.s.onRead
++		p.s.onRead = nil
++		f()
++	}
++	p.s.failed = true
++	return 0, errors.New("evicted")
++}
++func (p failingPiece) WriteAt(b []byte, _ int64) (int, error) { return len(b), nil }
++func (p failingPiece) MarkComplete() error                    { return nil }
++func (p failingPiece) MarkNotComplete() error                 { return nil }
++func (p failingPiece) Completion() storage.Completion {
++	return storage.Completion{Complete: !p.s.failed, Ok: true}
++}
++
++// The position moves to another piece while a storage read is failing.
++func TestMovedReaderDoesNotKeepClientLocked(t *testing.T) {
++	cfg := NewDefaultClientConfig()
++	cfg.ListenPort = 0
++	cfg.NoDHT = true
++	cfg.DisableTrackers = true
++	cfg.NoDefaultPortForwarding = true
++	cfg.DataDir = t.TempDir()
++	cl, err := NewClient(cfg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s := &failingStorage{}
++	const pieceLength = 1 << 15
++	info := metainfo.Info{Name: "x", PieceLength: pieceLength, Length: 4 * pieceLength, Pieces: make([]byte, 80)}
++	cl.lock()
++	tor := cl.newTorrent(metainfo.Hash{1}, s)
++	cl.torrents[tor.infoHash] = tor
++	tor.networkingEnabled = false
++	err = tor.setInfo(&info)
++	for i := 0; i < 4; i++ {
++		tor.updatePieceCompletion(pieceIndex(i))
++	}
++	cl.unlock()
++	if err != nil {
++		t.Fatal(err)
++	}
++	r := tor.NewReader()
++	s.onRead = func() { r.Seek(2*pieceLength, 0) }
++
++	done := make(chan interface{}, 1)
++	go func() {
++		defer func() { done <- recover() }()
++		_, err := r.Read(make([]byte, 1024))
++		if err == nil {
++			t.Error("failed read reported success")
++		}
++	}()
++	select {
++	case p := <-done:
++		if p != nil {
++			t.Errorf("read panicked: %v", p)
++		}
++	case <-time.After(10 * time.Second):
++		t.Fatal("read never returned")
++	}
++	free := make(chan struct{})
++	go func() { cl.lock(); cl.unlock(); close(free) }()
++	select {
++	case <-free:
++	case <-time.After(5 * time.Second):
++		t.Fatal("client lock is still held")
++	}
++}

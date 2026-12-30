@@ -1,0 +1,94 @@
+# Add-on for an existing Jellyfin + Seerr + Prowlarr. See README.md.
+services:
+  vpn:
+    image: qmcgaw/gluetun:v3.41.1
+    cap_add: [NET_ADMIN]
+    devices: [/dev/net/tun]
+    env_file: [vpn.env]
+    environment:
+      FIREWALL_INPUT_PORTS: "8090"
+    # A VPN may need several servers before one works. Without this, the first
+    # start gives up while it is still trying.
+    healthcheck: {start_period: 3m, retries: 6}
+    networks:
+      default:
+        aliases: [torrserver]
+    restart: unless-stopped
+
+  # Shares the VPN container's network, so torrents cannot leave outside the VPN.
+  torrserver:
+    build: torrserver
+    network_mode: service:vpn
+    depends_on:
+      vpn: {condition: service_healthy}
+    volumes:
+      - "${DATA_DIR:?}/torrserver:/opt/ts"
+    restart: unless-stopped
+
+  gateway:
+    build: gateway
+    user: "${PUID:-1000}:${PGID:-1000}"
+    env_file: [defaults/gateway.env]
+    environment:
+      CACHE_TOTAL_MAX_BYTES: "${CACHE_TOTAL_GB:-500}000000000"
+      STARTS_CACHE_MAX_BYTES: "${CACHE_STARTS_GB:-150}000000000"
+      HOT_CACHE_MAX_BYTES: "${CACHE_WATCHED_GB:-150}000000000"
+      MAINTENANCE_MIN_FREE_BYTES: "${MIN_FREE_GB:-64}000000000"
+    ports: ["${STREAM_PORT:-8090}:8090"]
+    volumes:
+      - "${CACHE_DIR:?}:/cache"
+      - "${LIBRARY_DIR:?}:/strm:ro"
+    depends_on: [torrserver]
+    restart: unless-stopped
+
+  bridge:
+    build: bridge
+    user: "${PUID:-1000}:${PGID:-1000}"
+    env_file: [defaults/bridge.env]
+    environment:
+      TZ: "${TZ:-UTC}"
+      JF_URL: "${JELLYFIN_URL:?}"
+      JF_API_KEY: "${JELLYFIN_API_KEY:?}"
+      JF_USER_ID: "${JELLYFIN_USER_ID:?}"
+      JF_STRM_ROOT: "${JELLYFIN_LIBRARY_PATH:?}"
+      JF_STRM_REPROBE: "${JF_STRM_REPROBE:-false}"
+      PREFER_ENGLISH_AUDIO: "${PREFER_ENGLISH_AUDIO:-false}"
+      SEERR_URL: "${SEERR_URL:?}"
+      SEERR_API_KEY: "${SEERR_API_KEY:?}"
+      PROWLARR_URL: "${PROWLARR_URL:?}"
+      PROWLARR_API_KEY: "${PROWLARR_API_KEY:?}"
+      TMDB_API_KEY: "${TMDB_API_KEY:?}"
+      SECRET_TOKEN: "${SECRET_TOKEN:?}"
+      SPOOF_API_KEY: "${SECRET_TOKEN:?}"
+      PUBLIC_TORRSERVER_BASE: "${STREAM_URL:?}"
+      STREAM_FINDER_URLS: "${STREAM_FINDER_URLS:-}"
+      JF_METADATA_MIN_FREE_BYTES: "${MIN_FREE_GB:-64}000000000"
+      STRM_SUBTITLE_LANGUAGES: "${SUBTITLE_LANGUAGES:-eng}"
+      STRICT_SEASON_ORDER: "${STRICT_SEASON_ORDER:-earliest}"
+      # Optional HLS web sources. Off unless enabled; see README.md.
+      HLS_SOURCES_ENABLED: "${HLS_SOURCES_ENABLED:-false}"
+      HLS_PUBLIC_BASE: "${HLS_PUBLIC_URL:-}"
+      HLS_DATA_DIR: /hls
+      HLS_BACKUP_DIR: "${HLS_BACKUP_DIR:-}"
+      HLS_RESOLVER_URL: http://hls-browser:5003
+      HLS_RESOLVER_TOKEN: "${HLS_RESOLVER_TOKEN:-}"
+      HLS_CRAWL_LIBRARY: "${HLS_CRAWL_LIBRARY:-true}"
+      HLS_CRAWL_CATALOGUE: "${HLS_CRAWL_CATALOGUE:-false}"
+    ports: ["${BRIDGE_PORT:-5002}:5002"]
+    volumes:
+      - "${LIBRARY_DIR:?}:/strm"
+      - "${DATA_DIR:?}/bridge:/strm/.strmbridge"
+      - "${DATA_DIR:?}/hls:/hls"
+      - "${BACKUP_DIR:-./backups}:/backups"
+    depends_on: [gateway]
+    restart: unless-stopped
+
+  # Started only with `docker compose --profile hls up`.
+  hls-browser:
+    build: hls-browser
+    profiles: [hls]
+    environment:
+      HLS_RESOLVER_TOKEN: "${HLS_RESOLVER_TOKEN:-}"
+    init: true
+    shm_size: 512mb
+    restart: unless-stopped

@@ -1,0 +1,8 @@
+.env
+vpn.env
+data/
+cache/
+library/
+backups/
+__pycache__/
+.test-work/
