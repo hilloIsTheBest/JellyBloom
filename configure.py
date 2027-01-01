@@ -2,6 +2,7 @@
 """Configure the Compose add-on without displaying or overwriting credentials."""
 import argparse
 import getpass
+import math
 import os
 from pathlib import Path
 import re
@@ -73,6 +74,21 @@ def validate(values, root=None):
     for key in ("PUID", "PGID", "CACHE_TOTAL_GB", "CACHE_STARTS_GB", "CACHE_WATCHED_GB", "MIN_FREE_GB"):
         if not values.get(key, "").isdigit():
             errors.append(f"{key}: a nonnegative integer is required")
+    for key, minimum in (("STRICT_SPEED_EVIDENCE_TTL_SECONDS", 300),
+                         ("STRM_HEALTH_SPEED_PROBE_BYTES", 1048576),
+                         ("STRM_HEALTH_SPEED_PROBES_PER_TICK", 0),
+                         ("STRM_HEALTH_SLOW_CONFIRM_SECONDS", 300)):
+        if key in values and (not values[key].isdigit() or int(values[key]) < minimum):
+            errors.append(f"{key}: an integer of at least {minimum} is required")
+    for key in ("STRM_HEALTH_SPEED_FACTOR", "STRM_HEALTH_SPEED_MIN_SECONDS"):
+        if key not in values:
+            continue
+        try:
+            value = float(values[key])
+            if not math.isfinite(value) or value < 1:
+                raise ValueError
+        except ValueError:
+            errors.append(f"{key}: a finite number of at least 1 is required")
     if all(values.get(key, "").isdigit() for key in ("CACHE_TOTAL_GB", "CACHE_STARTS_GB", "CACHE_WATCHED_GB")):
         if int(values["CACHE_TOTAL_GB"]) < 1 or any(int(values[key]) > int(values["CACHE_TOTAL_GB"])
                                                  for key in ("CACHE_STARTS_GB", "CACHE_WATCHED_GB")):

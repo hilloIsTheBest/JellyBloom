@@ -4994,6 +4994,28 @@ class PipelineTests(unittest.TestCase):
                         self.assertLess(sum(obs["seconds"] for obs in batch["observations"]), 2)
                         self.assertGreaterEqual(batch["spanSeconds"], 2)
 
+    def test_new_speed_proofs_expire_sooner_without_invalidating_old_or_full_cache(self):
+        bridge.STRICT_SETTINGS["speedEvidenceTTL"] = 3600
+        job = self.enqueue()
+        bridge.job_tick()
+        state = self.state(job)
+        for proof in state["evidence"].values():
+            self.assertAlmostEqual(proof["expires"] - proof["checked"], 3600, delta=1)
+            proof["expires"] = proof["checked"] + bridge.STRICT_SETTINGS["evidenceTTL"]
+        for entry in state["admitted"].values():
+            self.assertTrue(strict.admission_current(entry, state, bridge))
+
+        self.full.update((self.links[0], index) for index in (1, 2))
+        self.fail_sources.clear()
+        state["evidence"] = {}
+        strict.atomic_json(os.path.join(self.library, ".strmbridge", "pipeline", job["id"] + ".json"), state)
+        self.retry(job)
+        bridge.job_tick()
+        for proof in self.state(job)["evidence"].values():
+            self.assertTrue(proof["fullCache"])
+            self.assertAlmostEqual(proof["expires"] - proof["checked"],
+                                   bridge.STRICT_SETTINGS["evidenceTTL"], delta=1)
+
     def test_origin_observations_reject_short_malformed_and_stalled_responses(self):
         source = strict.source_record(bridge, self.links[0], self.files[0],
                                       {"id": 101, "season": 1, "number": 1, "runtime": 2700})

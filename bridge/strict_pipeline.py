@@ -1665,7 +1665,10 @@ class Pipeline:
             sample["speed"] = min(sample["speed"], existing["speed"])
             sample["headroom"] = min(sample["headroom"], existing["headroom"])
             sample["startup"] = max(sample["startup"], existing["startup"])
-        sample.update(version=PROOF_VERSION, revision=source["revision"], expires=time.time() + self.settings["evidenceTTL"],
+        ttl = self.settings["evidenceTTL"]
+        if not sample["fullCache"]:
+            ttl = min(ttl, self.settings["speedEvidenceTTL"])
+        sample.update(version=PROOF_VERSION, revision=source["revision"], expires=time.time() + ttl,
                       checked=time.time(), checks=existing.get("checks", 0) + 1)
         if observed_audio:
             sample["audio"] = observed_audio

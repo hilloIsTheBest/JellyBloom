@@ -839,7 +839,7 @@ class MaintenanceTests(unittest.TestCase):
         with patch.object(bridge, "_jellyfin_strm_media", return_value=media), \
                 patch.object(bridge, "foreground_jobs_pending", return_value=True), \
                 patch.object(bridge, "playback_active", return_value=watching), \
-                patch.object(bridge, "_existing_stream_healthy", side_effect=outcomes.get) as probe, \
+                patch.object(bridge, "_existing_stream_healthy", side_effect=lambda path, **kw: outcomes.get(path)) as probe, \
                 patch.object(bridge, "enqueue_job") as enqueue:
             for _ in range(rounds):
                 bridge.strm_health_tick()
@@ -875,6 +875,189 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(enqueue.call_args.kwargs["tmdb_id"], 7)
         self.assertEqual(enqueue.call_args.kwargs["external_id"], 77)
         self.assertEqual(enqueue.call_args.kwargs["seasons"], [2])
+
+    def speed_round(self, outcomes, *, watching=False, mutate=None):
+        self.patch("HEALTH_STATE_PATH", os.path.join(self.root, "health-state"))
+        paths = {name: self.stream("Movies/" + name + ".strm", source=name) for name in outcomes}
+        media = [(path, {"Type": "Movie", "Name": name, "RunTimeTicks": 18000000000})
+                 for name, path in paths.items()]
+
+        def probe(path, **kwargs):
+            name = os.path.basename(path).removesuffix(".strm")
+            proof = kwargs["observation"]
+            with open(path) as handle:
+                proof["source"] = bridge.hashlib.sha256(handle.readline().strip().encode()).hexdigest()
+            if kwargs["check_speed"] and outcomes[name] is not None:
+                proof.update(speedProbe=True, speedOK=outcomes[name],
+                             speedMiBps=0.5 if not outcomes[name] else 2, requiredMiBps=1)
+            if mutate:
+                mutate(path)
+            return True
+
+        with patch.object(bridge, "_jellyfin_strm_media", return_value=media), \
+                patch.object(bridge, "playback_active", return_value=watching), \
+                patch.object(bridge, "_existing_stream_healthy", side_effect=probe), \
+                patch.object(bridge, "enqueue_job") as enqueue:
+            bridge.strm_health_tick()
+        return enqueue, paths
+
+    def test_slow_responding_source_needs_repeated_corroborated_checks(self):
+        for attempt in range(3):
+            enqueue, paths = self.speed_round({"slow": False, "fast": True})
+            self.assertEqual(enqueue.call_count, int(attempt == 2))
+        self.assertEqual(enqueue.call_args.kwargs["target_path"], paths["slow"])
+        self.assertTrue(enqueue.call_args.kwargs["speed_repair"])
+
+    def test_slow_speed_without_another_fast_origin_never_condemns(self):
+        for _ in range(4):
+            enqueue, _ = self.speed_round({"slow": False, "also-slow": False})
+            enqueue.assert_not_called()
+        self.assertEqual(bridge._read_health_state()["slowFailures"], {})
+
+    def test_recovered_speed_and_changed_pointer_reset_slow_strikes(self):
+        for _ in range(2):
+            self.speed_round({"slow": False, "fast": True})
+        self.speed_round({"slow": True, "fast": True})
+        enqueue, _ = self.speed_round({"slow": False, "fast": True})
+        enqueue.assert_not_called()
+        self.assertEqual(list(bridge._read_health_state()["slowFailures"].values()), [1])
+        self.speed_round({"slow": False, "fast": True},
+                         mutate=lambda path: self.stream(os.path.relpath(path, self.root), source="new"))
+        self.assertEqual(list(bridge._read_health_state()["slowFailures"].values()), [1])
+
+    def test_uncorroborated_and_stale_speed_strikes_cannot_trigger_repair(self):
+        self.speed_round({"slow": False, "fast": True})
+        self.speed_round({"slow": False, "fast": True})
+        enqueue, _ = self.speed_round({"slow": False, "fast": None})
+        enqueue.assert_not_called()
+        state = bridge._read_health_state()
+        state["slowChecked"] = {path: 0 for path in state["slowChecked"]}
+        bridge._write_health_state(state)
+        enqueue, _ = self.speed_round({"slow": False, "fast": True})
+        enqueue.assert_not_called()
+        self.assertEqual(list(bridge._read_health_state()["slowFailures"].values()), [1])
+
+    def test_slow_checks_stop_for_viewers_and_have_an_attempt_cap(self):
+        enqueue, _ = self.speed_round({"slow": False, "fast": True}, watching=True)
+        enqueue.assert_not_called()
+        media = [(str(n), {"Type": "Movie", "RunTimeTicks": 1}) for n in range(6)]
+        attempts = []
+
+        def probe(path, **kwargs):
+            attempts.append(kwargs["check_speed"])
+            kwargs["observation"]["speedProbe"] = kwargs["check_speed"]
+            return False
+
+        with patch.object(bridge, "_jellyfin_strm_media", return_value=media), \
+                patch.object(bridge, "playback_active", return_value=False), \
+                patch.object(bridge, "_existing_stream_healthy", side_effect=probe):
+            bridge.strm_health_tick()
+        self.assertEqual(attempts, [True, True, False, False, False, False])
+
+    def test_slow_repair_cannot_close_just_because_source_delivers_bytes(self):
+        self.patch("JOBS_DIR", os.path.join(self.root, "requests"))
+        os.makedirs(bridge.JOBS_DIR)
+        path = self.stream()
+        job = bridge.enqueue_job("tv", "Test", seasons=[1], external_id=7,
+                                 target_path=path, priority=100, speed_repair=True)
+        with patch.object(bridge, "_existing_stream_healthy", return_value=True) as probe:
+            self.assertFalse(bridge.repair_unneeded(job))
+        probe.assert_not_called()
+
+    def test_speed_probe_excludes_cold_start_and_yields_mid_read(self):
+        path = self.stream()
+        total, start = 1024 ** 3, bridge.STRM_HEALTH_PROBE_OFFSET
+        size = min(bridge.STRM_HEALTH_SPEED_PROBE_BYTES,
+                   bridge.math.ceil(total / 1800 * bridge.STRM_HEALTH_SPEED_FACTOR
+                                    * bridge.STRM_HEALTH_SPEED_MIN_SECONDS * 2))
+        cache = self.response({"Content-Length": str(total), "X-STRM-Prefix-Bytes": str(start)})
+        for rate, expected in ((0.5, False), (2, True)):
+            with self.subTest(rate=rate):
+                clock = [0]
+                response = self.response({"Content-Range": f"bytes {start}-{start + size - 1}/{total}"})
+                response.getcode.return_value = 206
+                first = [True]
+
+                def read(amount):
+                    if first[0]:
+                        clock[0] += 10
+                        first[0] = False
+                    clock[0] += amount / (rate * 1048576)
+                    return b"x" * amount
+
+                response.read1.side_effect = read
+                observation = {}
+                with patch.object(bridge, "foreground_jobs_pending", return_value=False), \
+                        patch.object(bridge, "playback_active", return_value=False), \
+                        patch.object(bridge.time, "monotonic", side_effect=lambda: clock[0]), \
+                        patch.object(bridge, "urlopen", side_effect=[cache, response]):
+                    self.assertTrue(bridge._existing_stream_healthy(
+                        path, observation=observation, runtime_ticks=18000000000, check_speed=True))
+                self.assertIs(observation["speedOK"], expected)
+                self.assertAlmostEqual(observation["speedMiBps"], rate)
+        with patch.object(bridge, "foreground_jobs_pending", return_value=False), \
+                patch.object(bridge, "playback_active", return_value=True), \
+                patch.object(bridge, "urlopen", side_effect=[cache, response]):
+            self.assertIsNone(bridge._existing_stream_healthy(
+                path, observation={}, runtime_ticks=18000000000, check_speed=True))
+
+    def test_foreground_requests_and_unknown_runtime_keep_probe_small(self):
+        for pending, runtime in ((True, 18000000000), (False, None), (False, float("nan"))):
+            with self.subTest(pending=pending, runtime=runtime):
+                size, start = bridge.STRM_HEALTH_PROBE_BYTES, bridge.STRM_HEALTH_PROBE_OFFSET
+                cache = self.response({"Content-Length": str(1024 ** 3)})
+                response = self.response({"Content-Range": f"bytes {start}-{start + size - 1}/{1024 ** 3}"})
+                response.getcode.return_value = 206
+                response.read1.side_effect = lambda amount: b"x" * amount
+                observation = {}
+                with patch.object(bridge, "foreground_jobs_pending", return_value=pending), \
+                        patch.object(bridge, "playback_active", return_value=False), \
+                        patch.object(bridge, "urlopen", side_effect=[cache, response]) as opened:
+                    self.assertTrue(bridge._existing_stream_healthy(
+                        self.stream(), observation=observation, runtime_ticks=runtime, check_speed=True))
+                self.assertNotIn("speedOK", observation)
+                self.assertEqual(opened.call_args.args[0].get_header("Range"), f"bytes={start}-{start + size - 1}")
+
+    def test_speed_checks_use_distinct_ranges_and_ignore_short_partial_samples(self):
+        path = self.stream()
+        total = 1024 ** 3
+        start = bridge.STRM_HEALTH_PROBE_OFFSET + 16 * 1024 ** 2
+        size = min(bridge.STRM_HEALTH_SPEED_PROBE_BYTES,
+                   bridge.math.ceil(total / 1800 * bridge.STRM_HEALTH_SPEED_FACTOR
+                                    * bridge.STRM_HEALTH_SPEED_MIN_SECONDS * 2))
+        with open(path) as handle:
+            source = bridge.hashlib.sha256(handle.readline().strip().encode()).hexdigest()
+        cache = self.response({"Content-Length": str(total)})
+        response = self.response({"Content-Range": f"bytes {start}-{start + size - 1}/{total}"})
+        response.getcode.return_value = 206
+        response.read1.side_effect = lambda amount: b"x" * amount
+        observation = {}
+        with patch.object(bridge, "foreground_jobs_pending", return_value=False), \
+                patch.object(bridge, "playback_active", return_value=False), \
+                patch.object(bridge, "urlopen", side_effect=[cache, response]) as opened:
+            self.assertTrue(bridge._existing_stream_healthy(
+                path, observation=observation, runtime_ticks=18000000000, check_speed=True,
+                next_speed_offset=start, expected_source=source))
+        self.assertEqual(opened.call_args.args[0].get_header("Range"), f"bytes={start}-{start + size - 1}")
+        self.assertEqual(observation["rangeEnd"], start + size)
+
+        remaining = [bridge.STRM_HEALTH_PROBE_BYTES]
+
+        def read(amount):
+            if remaining[0] <= 0:
+                raise TimeoutError("speed sample stalled after liveness bytes")
+            remaining[0] -= amount
+            return b"x" * amount
+
+        response.read1.side_effect = read
+        with patch.object(bridge, "foreground_jobs_pending", return_value=False), \
+                patch.object(bridge, "playback_active", return_value=False), \
+                patch.object(bridge, "urlopen", side_effect=[cache, response]):
+            observation = {}
+            self.assertIsNone(bridge._existing_stream_healthy(
+                path, observation=observation, runtime_ticks=18000000000, check_speed=True,
+                next_speed_offset=start, expected_source=source))
+        self.assertNotIn("speedOK", observation)
 
     def test_busy_origin_is_not_a_dead_source(self):
         cache = self.response({"Content-Length": "999999999"})

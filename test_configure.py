@@ -54,6 +54,27 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(vpn.read_text(), "existing-vpn-configuration\n")
         self.assertEqual((self.root / ".env").read_bytes(), before)
 
+    def test_speed_tuning_rejects_invalid_values_without_writing_credentials(self):
+        for key, value in (("STRICT_SPEED_EVIDENCE_TTL_SECONDS", "0"),
+                           ("STRM_HEALTH_SPEED_PROBE_BYTES", "not-a-number"),
+                           ("STRM_HEALTH_SPEED_PROBE_BYTES", "1"),
+                           ("STRM_HEALTH_SPEED_PROBES_PER_TICK", "-1"),
+                           ("STRM_HEALTH_SLOW_CONFIRM_SECONDS", "1"),
+                           ("STRM_HEALTH_SPEED_FACTOR", "nan"),
+                           ("STRM_HEALTH_SPEED_FACTOR", "inf"),
+                           ("STRM_HEALTH_SPEED_FACTOR", "0.5"),
+                           ("STRM_HEALTH_SPEED_MIN_SECONDS", "0")):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                configure.save(self.root, {**self.values, key: value})
+            self.assertFalse((self.root / ".env").exists())
+
+    def test_older_configuration_and_disabled_speed_checks_remain_valid(self):
+        old = {key: value for key, value in self.values.items()
+               if not key.startswith(("STRICT_SPEED_", "STRM_HEALTH_"))}
+        self.assertEqual(configure.validate(old, self.root), [])
+        configure.save(self.root, {**self.values, "STRM_HEALTH_SPEED_PROBES_PER_TICK": "0"})
+        self.assertEqual(configure.read_env(self.root / ".env")["STRM_HEALTH_SPEED_PROBES_PER_TICK"], "0")
+
 
 if __name__ == "__main__":
     unittest.main()

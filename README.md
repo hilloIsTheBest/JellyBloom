@@ -160,6 +160,61 @@ never deletes existing episodes while alternatives are being tested. Ordinary
 retries keep their existing behavior. Do not retry every legacy title blindly;
 inspect the admitted/indexed source and actual audio first.
 
+## Sustained speed and slow-source repair
+
+New torrent speed proofs expire after **24 hours** unless the whole file is
+cached. Existing valid proofs keep their original expiry, so an update does not
+instantly requalify the entire library. Fully cached files keep the normal
+coverage checks and longer proof lifetime.
+
+Idle health checks can also detect torrents that still respond but stream too
+slowly. By default, at most two larger checks run per tick, using distinct ranges
+beyond the gateway's cached prefix and previously sampled bytes. Each is capped at 8 MiB
+and scaled down for lower-bitrate media. Cold-start delay is excluded from
+transfer speed. A slow strike requires at least five seconds below 1.2 times
+the episode's average bitrate and another speed-qualified origin in the same
+tick. Three corroborated strikes, at most two hours apart, queue the existing repair
+pipeline; a single dip or an uncorroborated slowdown does not.
+
+Checks yield to viewers and foreground requests. Unknown runtime, busy origins
+and short or partial speed samples do not condemn a source. Recovered speed,
+full cache or a changed source clears strikes. Slow-source repairs require fresh
+admission rather than closing just because a small byte-range read works.
+Working files stay in place until replacements qualify; there is no automatic
+mid-playback source swap. HLS keeps its existing health path.
+
+Optional `.env` controls:
+
+| Setting | Default | Purpose |
+| --- | ---: | --- |
+| `STRICT_SPEED_EVIDENCE_TTL_SECONDS` | 86400 | New uncached speed-proof lifetime |
+| `STRM_HEALTH_SPEED_PROBE_BYTES` | 8388608 | Maximum bytes per larger check; at least 1048576 |
+| `STRM_HEALTH_SPEED_PROBES_PER_TICK` | 2 | Larger checks per tick; `0` disables them |
+| `STRM_HEALTH_SPEED_FACTOR` | 1.2 | Required throughput relative to average bitrate |
+| `STRM_HEALTH_SPEED_MIN_SECONDS` | 5 | Minimum flow duration for a slow strike |
+| `STRM_HEALTH_SLOW_CONFIRM_SECONDS` | 7200 | Maximum gap between slow strikes |
+
+These are bounded samples, not a guarantee against future peer slowdowns or
+bitrate spikes. Fully local downloads provide a stronger playback guarantee.
+
+## Updating an existing installation
+
+Update when nobody is watching. Back up your configuration, bridge state and
+library, including `.retired-sources`, then run:
+
+```sh
+git pull --ff-only
+python3 configure.py --check
+docker compose up -d --build --no-deps bridge
+docker compose ps bridge
+```
+
+Older `.env` files do not need the new controls: Compose supplies their defaults.
+Do not rerun setup or replace existing `.env`/`vpn.env` files. This update does
+not require restarting Jellyfin, the gateway or VPN, or deleting/re-requesting
+your library. Check bridge health and an operator-approved request/playback
+afterward; a healthy container alone does not prove every source works.
+
 ## Optional: another torrent finder
 
 `STREAM_FINDER_URLS` accepts Stremio-style add-ons that list torrents per episode. It is off by

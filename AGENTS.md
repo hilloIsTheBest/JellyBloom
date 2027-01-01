@@ -57,6 +57,15 @@ do not assume access to the maintainer's infrastructure or credentials.
 
 ## Optional features
 
+The README's sustained-speed section documents bounded idle-time slow-source
+checks and the 24-hour lifetime for new uncached speed proofs. Preserve valid
+existing receipts and working media during upgrades. A healthy source is not
+proof of uninterrupted future playback; do not promise seamless mid-playback
+swapping. If the operator wants to disable the larger checks, set
+`STRM_HEALTH_SPEED_PROBES_PER_TICK=0`, not a library deletion or VPN bypass.
+For existing installs follow the README upgrade steps, wait for idle playback,
+and retain `.env`, `vpn.env`, worker state and `.retired-sources` backups.
+
 HLS, audio upgrades and the STRM MediaInfo plugin are opt-in. Read their README
 sections and explain the limitations before enabling them. Web-source discovery
 does not use the torrent VPN. Do not claim native HLS offline downloads are

@@ -84,6 +84,11 @@ STRM_HEALTH_BATCH_SIZE = int(os.getenv("STRM_HEALTH_BATCH_SIZE", "12"))
 STRM_HEALTH_FAILURE_THRESHOLD = int(os.getenv("STRM_HEALTH_FAILURE_THRESHOLD", "3"))
 STRM_HEALTH_PROBE_BYTES = int(os.getenv("STRM_HEALTH_PROBE_BYTES", "65536"))
 STRM_HEALTH_PROBE_OFFSET = int(os.getenv("STRM_HEALTH_PROBE_OFFSET", "134217728"))
+STRM_HEALTH_SPEED_PROBE_BYTES = int(os.getenv("STRM_HEALTH_SPEED_PROBE_BYTES", str(8 * 1024 ** 2)))
+STRM_HEALTH_SPEED_PROBES_PER_TICK = max(0, int(os.getenv("STRM_HEALTH_SPEED_PROBES_PER_TICK", "2")))
+STRM_HEALTH_SPEED_FACTOR = max(1.0, float(os.getenv("STRM_HEALTH_SPEED_FACTOR", "1.2")))
+STRM_HEALTH_SPEED_MIN_SECONDS = max(1.0, float(os.getenv("STRM_HEALTH_SPEED_MIN_SECONDS", "5")))
+STRM_HEALTH_SLOW_CONFIRM_SECONDS = max(300, int(os.getenv("STRM_HEALTH_SLOW_CONFIRM_SECONDS", "7200")))
 SPOOF_API_KEY = os.getenv("SPOOF_API_KEY", "")
 SEERR_RECONCILE_SECONDS = int(os.getenv("SEERR_RECONCILE_SECONDS", "300"))
 STRM_DELETE_SWEEP_SECONDS = int(os.getenv("STRM_DELETE_SWEEP_SECONDS", "300"))
@@ -221,6 +226,7 @@ STRICT_SETTINGS = {
     "minSampleSeconds": float(os.getenv("STRICT_SAMPLE_SECONDS", "2")),
     "windowSeconds": float(os.getenv("STRICT_WINDOW_SECONDS", "5")),
     "evidenceTTL": int(os.getenv("STRICT_EVIDENCE_TTL_SECONDS", "172800")),
+    "speedEvidenceTTL": max(300, int(os.getenv("STRICT_SPEED_EVIDENCE_TTL_SECONDS", "86400"))),
     "warmBytes": int(os.getenv("STRICT_WARM_BYTES", str(136 * 1024 ** 2))),
     "warmSources": max(1, int(os.getenv("STRICT_WARM_SOURCES", "4"))),
     "seasonOrder": os.getenv("STRICT_SEASON_ORDER", "earliest").strip().lower(),
@@ -3190,7 +3196,7 @@ def job_eligible(job):
             or bool(job.get("audioUpgrade")))
 
 def enqueue_job(kind, title, year=None, seasons=None, external_id=None,
-                target_path=None, priority=50, tmdb_id=None, audio_upgrade=False):
+                target_path=None, priority=50, tmdb_id=None, audio_upgrade=False, speed_repair=False):
     identity = f"{kind}|{external_id or ''}|{title.casefold()}"
     if audio_upgrade:
         identity = "audio|" + identity + "|" + os.path.realpath(target_path)
@@ -3212,6 +3218,11 @@ def enqueue_job(kind, title, year=None, seasons=None, external_id=None,
             reported = existing.get("repairPaths") or [existing.get("targetPath")]
             if target_path not in reported and existing.get("status") != "cancelled":
                 existing["repairPaths"] = reported + [target_path]
+                _write_job(existing)
+            if (speed_repair and not existing.get("speedRepair")
+                    and existing.get("status") != "cancelled" and job_id not in ACTIVE_JOB_IDS):
+                existing.update(speedRepair=True, nextAttempt=0, revision=time.time_ns())
+                existing.pop("repairUnneeded", None)
                 _write_job(existing)
             return existing
         # A repair closed because its files play again replaced nothing, so
@@ -3248,6 +3259,8 @@ def enqueue_job(kind, title, year=None, seasons=None, external_id=None,
                        targetPath=target_path, repairPaths=[target_path])
         if audio_upgrade:
             job["audioUpgrade"] = True
+        if speed_repair:
+            job["speedRepair"] = True
         if tombstoned:
             for field in ("deletedByUser", "seerrDeletePending", "seerrMediaDeleted", "publishedPath"):
                 job.pop(field, None)
@@ -3260,7 +3273,7 @@ def enqueue_job(kind, title, year=None, seasons=None, external_id=None,
 def repair_unneeded(job):
     """A source that failed when the repair was queued may deliver again."""
     if (int(job.get("priority") or 0) < 100 or job.get("monitor") or job.get("audioUpgrade")
-            or job.get("releaseChecks") or job.get("requalifyLegacy")):
+            or job.get("releaseChecks") or job.get("requalifyLegacy") or job.get("speedRepair")):
         return False
     paths = job.get("repairPaths") or [job.get("targetPath")]
     return all(path and path.endswith(".strm") and os.path.isfile(path)
@@ -3749,15 +3762,17 @@ def _jellyfin_series_details(series_id):
         raise ValueError(f"Jellyfin series not found: {series_id}")
     return items[0]
 
-def _existing_stream_healthy(path):
-    """True: the source delivered. "cached": it was not needed. None: too busy
-    to tell. False: it did not deliver. Speed is judged on admission; a cold
-    read beside request work says nothing about how a title plays."""
+def _existing_stream_healthy(path, *, observation=None, runtime_ticks=None, check_speed=False,
+                             next_speed_offset=0, expected_source=None):
+    """Check delivery; optionally measure idle-time flow beyond the cached prefix."""
+    speed_check, data = False, bytearray()
     try:
         with open(path, encoding="utf-8") as handle:
             url = handle.readline().strip()
         if not url:
             return False
+        if observation is not None:
+            observation["source"] = hashlib.sha256(url.encode()).hexdigest()
         parsed = urlparse(url)
         if parsed.path.startswith(hls_sources.PLAY_PATH):
             # With HLS switched off these files cannot play, so let repair replace them.
@@ -3767,6 +3782,9 @@ def _existing_stream_healthy(path):
         origin_url = f"{TORR}{parsed.path}?{parsed.query}"
         start = STRM_HEALTH_PROBE_OFFSET
         probe_bytes = STRM_HEALTH_PROBE_BYTES
+        total_bytes = 0
+        speed_check = False
+        required, speed_bytes = None, 0
         if gateway_metadata_available():
             cache_request = Request(
                 url, headers={"X-STRM-Cache-Only": "true"}, method="HEAD",
@@ -3783,21 +3801,49 @@ def _existing_stream_healthy(path):
             if total_bytes > 0:
                 if start >= total_bytes - tail_bytes:
                     start = cached_end
+                speed_check = (check_speed and observation is not None
+                               and type(runtime_ticks) in (int, float) and runtime_ticks > 0
+                               and math.isfinite(runtime_ticks)
+                               and not foreground_jobs_pending())
+                if speed_check:
+                    required = total_bytes / 1048576 / (runtime_ticks / 10000000) * STRM_HEALTH_SPEED_FACTOR
+                    speed_bytes = max(probe_bytes, min(STRM_HEALTH_SPEED_PROBE_BYTES,
+                        math.ceil(required * 1048576 * STRM_HEALTH_SPEED_MIN_SECONDS * 2)))
+                    speed_start = max(start, next_speed_offset if observation["source"] == expected_source else 0)
+                    if speed_start + speed_bytes <= total_bytes - tail_bytes:
+                        start, probe_bytes = speed_start, speed_bytes
+                    else:
+                        speed_check = False
                 probe_bytes = min(probe_bytes, total_bytes - tail_bytes - start)
         end = start + probe_bytes - 1
         request = Request(origin_url, headers={
             "Range": f"bytes={start}-{end}",
             "X-STRM-No-Read-Ahead": "true",
         })
+        if speed_check:
+            observation["speedProbe"] = True
         started = time.monotonic()
+        flow_started, flow_bytes = None, 0
+        next_guard = started
         with urlopen(request, timeout=TORR_STREAM_PROBE_TIMEOUT) as response:
             data = bytearray()
             while (len(data) < probe_bytes
                    and time.monotonic() - started < TORR_STREAM_PROBE_TIMEOUT):
+                if observation is not None and time.monotonic() >= next_guard:
+                    if playback_active() or speed_check and foreground_jobs_pending():
+                        return None
+                    next_guard = time.monotonic() + 0.5
+                if observation is not None:
+                    remaining = TORR_STREAM_PROBE_TIMEOUT - (time.monotonic() - started)
+                    strict_pipeline.socket_timeout(response, max(0.001, min(5, remaining)))
                 chunk = response.read1(min(65536, probe_bytes - len(data)))
                 if not chunk:
                     break
                 data.extend(chunk)
+                if flow_started is None:
+                    flow_started = time.monotonic()
+                else:
+                    flow_bytes += len(chunk)
             elapsed = max(time.monotonic() - started, 0.001)
             healthy = (
                 response.getcode() == 206
@@ -3807,6 +3853,20 @@ def _existing_stream_healthy(path):
             if not healthy:
                 log("strm health incomplete range:", path, len(data), "bytes in",
                     round(elapsed, 1), "s")
+            elif speed_check and flow_bytes > 0:
+                flow_seconds = max(time.monotonic() - flow_started, 0.001)
+                speed = flow_bytes / 1048576 / flow_seconds
+                observation.update(speedMiBps=round(speed, 4), requiredMiBps=round(required, 4))
+                # A short fast burst may clear a strike, but cannot condemn a source.
+                if speed >= required:
+                    observation["speedOK"] = True
+                elif (probe_bytes >= speed_bytes
+                      and flow_seconds >= STRM_HEALTH_SPEED_MIN_SECONDS):
+                    observation["speedOK"] = False
+                observation["rangeEnd"] = start + probe_bytes
+            if speed_check and not healthy and len(data) >= STRM_HEALTH_PROBE_BYTES:
+                # A larger speed sample timing out is not a failed small liveness probe.
+                return None
             return healthy
     except HTTPError as e:
         if e.code in (429, 503):
@@ -3829,6 +3889,8 @@ def _existing_stream_healthy(path):
             return None if getattr(suffix_error, "code", None) in (429, 503) else False
     except Exception as e:
         log("strm health probe failed:", path, e)
+        if speed_check and len(data) >= STRM_HEALTH_PROBE_BYTES:
+            return None
         return False
 
 def _stream_source_key(path):
@@ -3845,12 +3907,19 @@ def _health_batch(media, state):
         return []
     cursor = int(state.get("cursor", 0))
     failures = state.get("failures") or {}
+    slow = state.get("slowFailures") or {}
     # Recheck failed sources next cycle, rather than after another whole-library
     # rotation; reserve half the batch for discovering other broken items.
     retry_paths = sorted(
         (path for path, _ in media if int(failures.get(path, 0)) > 0),
         key=lambda path: ((state.get("lastProbe") or {}).get(path, 0), path),
     )[:max(1, STRM_HEALTH_BATCH_SIZE // 2)]
+    slow_paths = sorted((path for path, _ in media if int(slow.get(path, 0)) > 0
+                         and path not in retry_paths),
+                        key=lambda path: ((state.get("lastProbe") or {}).get(path, 0), path))
+    # Leave a speed-check slot for a different source to corroborate origin health.
+    if slow_paths and len(retry_paths) < max(1, STRM_HEALTH_BATCH_SIZE // 2):
+        retry_paths.append(slow_paths[0])
     by_path = dict(media)
     batch = [(path, by_path[path], None) for path in retry_paths]
     chosen = set(retry_paths)
@@ -3867,35 +3936,87 @@ def strm_health_tick():
     media = _jellyfin_strm_media()
     state = _read_health_state()
     failures = state.get("failures") or {}
+    slow = state.get("slowFailures") or {}
+    slow_checked = state.get("slowChecked") or {}
+    sources = state.get("sources") or {}
+    speed_offsets = state.get("speedOffsets") or {}
     cursor = int(state.get("cursor") or 0)
     batch = _health_batch(media, state)
     results = []
     next_cursor = cursor
     last_probe = state.get("lastProbe") or {}
+    speed_probes = 0
     for path, item, cursor_after in batch:
         with MAINTENANCE_LOCK.auxiliary():
             if playback_active():
                 break
-            healthy = _existing_stream_healthy(path)
-        results.append((path, item, healthy))
+            observation = {}
+            speed_check = speed_probes < STRM_HEALTH_SPEED_PROBES_PER_TICK
+            healthy = _existing_stream_healthy(path, observation=observation,
+                runtime_ticks=item.get("RunTimeTicks"), check_speed=speed_check,
+                next_speed_offset=speed_offsets.get(path, 0), expected_source=sources.get(path))
+            if observation.get("speedProbe"):
+                speed_probes += 1
+            if playback_active():
+                break
+            revision = observation.get("source")
+            if revision:
+                try:
+                    with open(path, encoding="utf-8") as handle:
+                        current = hashlib.sha256(handle.readline().strip().encode()).hexdigest()
+                except OSError:
+                    current = None
+                if current != revision:
+                    healthy = None
+                    observation.pop("speedOK", None)
+                elif sources.get(path) != revision:
+                    failures.pop(path, None)
+                    slow.pop(path, None)
+                    slow_checked.pop(path, None)
+                    sources[path] = revision
+                    speed_offsets.pop(path, None)
+                if current == revision and observation.get("rangeEnd"):
+                    speed_offsets[path] = observation["rangeEnd"]
+        results.append((path, item, healthy, observation))
         if cursor_after is not None:
             next_cursor = cursor_after
         last_probe[path] = time.time()
     # A dropped VPN looks like many dead sources. Only believe a failure when
     # another source delivered in the same round.
-    origin_works = any(healthy is True for _, _, healthy in results)
+    origin_works = any(healthy is True for _, _, healthy, _ in results)
     replacements = 0
     queued_replacements = set()
     series_cache = {}
-    for path, item, healthy in results:
-        if healthy:
+    for path, item, healthy, observation in results:
+        speed_bad = healthy is True and observation.get("speedOK") is False
+        speed_good_elsewhere = any(
+            other != path and result is True and proof.get("speedOK") is True
+            and proof.get("source") != observation.get("source")
+            for other, _, result, proof in results)
+        if healthy and not speed_bad:
             failures.pop(path, None)
+            if healthy == "cached" or observation.get("speedOK") is True:
+                slow.pop(path, None)
+                slow_checked.pop(path, None)
             continue
-        if healthy is None or not origin_works:
+        if speed_bad:
+            failures.pop(path, None)
+            if not speed_good_elsewhere:
+                continue
+            now = time.time()
+            count = (int(slow.get(path, 0)) if now - slow_checked.get(path, 0)
+                     <= STRM_HEALTH_SLOW_CONFIRM_SECONDS else 0) + 1
+            slow[path], slow_checked[path] = count, now
+            log("strm health slow source:", observation.get("source"),
+                observation["speedMiBps"], "<", observation["requiredMiBps"], "MiB/s; strike", count)
+        elif healthy is None or not origin_works:
             continue
-        count = int(failures.get(path) or 0) + 1
-        failures[path] = count
+        else:
+            count = int(failures.get(path) or 0) + 1
+            failures[path] = count
         if count >= STRM_HEALTH_FAILURE_THRESHOLD and replacements < 2:
+            if playback_active():
+                break
             if item.get("Type") == "Episode":
                 series_id = item.get("SeriesId")
                 season = item.get("ParentIndexNumber")
@@ -3924,6 +4045,7 @@ def strm_health_tick():
                     tmdb_id=int(tmdb_id) if str(tmdb_id or "").isdigit() else None,
                     target_path=path,
                     priority=100,
+                    speed_repair=speed_bad,
                 )
             else:
                 providers = item.get("ProviderIds") or {}
@@ -3936,9 +4058,12 @@ def strm_health_tick():
                     external_id=int(tmdb_id) if str(tmdb_id or "").isdigit() else None,
                     target_path=path,
                     priority=100,
+                    speed_repair=speed_bad,
                 )
             queued_replacements.add(replacement_key)
             failures[path] = 0
+            slow.pop(path, None)
+            slow_checked.pop(path, None)
             replacements += 1
             log("strm health queued replacement:", path)
     current_paths = {path for path, _ in media}
@@ -3948,11 +4073,15 @@ def strm_health_tick():
     }
     state["cursor"] = next_cursor if media else 0
     state["failures"] = failures
+    state["slowFailures"] = {path: count for path, count in slow.items() if path in current_paths}
+    state["slowChecked"] = {path: at for path, at in slow_checked.items() if path in current_paths}
+    state["sources"] = {path: revision for path, revision in sources.items() if path in current_paths}
+    state["speedOffsets"] = {path: offset for path, offset in speed_offsets.items() if path in current_paths}
     state["lastProbe"] = {
         path: checked for path, checked in last_probe.items() if path in current_paths
     }
     _write_health_state(state)
-    outcomes = [healthy for _, _, healthy in results]
+    outcomes = [healthy for _, _, healthy, _ in results]
     log("strm health checked", len(outcomes), "failed", outcomes.count(False),
         "busy", outcomes.count(None), "replacements", replacements)
 
